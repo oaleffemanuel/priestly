@@ -1,0 +1,15 @@
+{
+  "files": {
+    "main.css": "/priestly/static/css/main.e6c13ad2.css",
+    "main.js": "/priestly/static/js/main.6b35ae54.js",
+    "static/js/453.af205ec6.chunk.js": "/priestly/static/js/453.af205ec6.chunk.js",
+    "index.html": "/priestly/index.html",
+    "main.e6c13ad2.css.map": "/priestly/static/css/main.e6c13ad2.css.map",
+    "main.6b35ae54.js.map": "/priestly/static/js/main.6b35ae54.js.map",
+    "453.af205ec6.chunk.js.map": "/priestly/static/js/453.af205ec6.chunk.js.map"
+  },
+  "entrypoints": [
+    "static/css/main.e6c13ad2.css",
+    "static/js/main.6b35ae54.js"
+  ]
+}
