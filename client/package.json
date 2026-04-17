@@ -6,8 +6,8 @@
     "@testing-library/dom": "^10.4.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
-    "@testing-library/user-event": "^13.5.0",
-    "axios": "^1.13.6",
+    "@testing-library/user-event": "^14.6.1",
+    "axios": "^1.15.0",
     "lucide-react": "^1.0.1",
     "react": "^19.2.4",
     "react-calendar": "^6.0.0",
@@ -43,10 +43,8 @@
     ]
   },
   "devDependencies": {
-    "autoprefixer": "^10.4.27",
     "gh-pages": "^6.3.0",
-    "postcss": "^8.5.8",
-    "tailwindcss": "^4.2.2"
+    "tailwindcss": "^3.4.17"
   },
   "homepage": "https://oaleffemanuel.github.io/priestly"
 }

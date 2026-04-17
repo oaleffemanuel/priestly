@@ -17,6 +17,7 @@ app.use(express.json());
 
 const PRIMARY_CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID || fileCreds.calendar_id;
 const SECONDARY_CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID_PADRE2 || fileCreds.calendar_id_padre2 || null;
+const SPREADSHEET_ID = process.env.GOOGLE_SPREADSHEET_ID || fileCreds.spreadsheet_id || null;
 const GOOGLE_CLIENT_EMAIL = process.env.GOOGLE_CLIENT_EMAIL || fileCreds.client_email;
 const GOOGLE_PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || fileCreds.private_key || '').replace(/\\n/g, '\n');
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
@@ -164,10 +165,79 @@ const auth = new google.auth.GoogleAuth({
     client_email: GOOGLE_CLIENT_EMAIL,
     private_key: GOOGLE_PRIVATE_KEY,
   },
-  scopes: ['https://www.googleapis.com/auth/calendar'],
+  scopes: [
+    'https://www.googleapis.com/auth/calendar',
+    'https://www.googleapis.com/auth/spreadsheets',
+  ],
 });
 
 const calendar = google.calendar({ version: 'v3' });
+const sheets = google.sheets({ version: 'v4' });
+
+async function appendToAgendamentosSheet(authClient, data) {
+  if (!SPREADSHEET_ID) return;
+
+  await sheets.spreadsheets.values.append({
+    auth: authClient,
+    spreadsheetId: SPREADSHEET_ID,
+    range: 'Agendamentos!A:G',
+    valueInputOption: 'USER_ENTERED',
+    resource: {
+      values: [[
+        new Date().toISOString(),
+        data.nome,
+        data.email,
+        data.telefone,
+        data.sacerdote,
+        data.dataHora,
+        data.primeiraVez ? 'Sim' : 'Não',
+      ]],
+    },
+  });
+}
+
+async function upsertUsuario(authClient, data) {
+  if (!SPREADSHEET_ID) return;
+
+  const response = await sheets.spreadsheets.values.get({
+    auth: authClient,
+    spreadsheetId: SPREADSHEET_ID,
+    range: 'Usuarios!A:F',
+  });
+
+  const rows = response.data.values || [];
+  const existingIndex = rows.findIndex((row, i) =>
+    i > 0 && (row[1] === data.email || row[2] === data.telefone)
+  );
+
+  if (existingIndex >= 0) {
+    const currentCount = parseInt(rows[existingIndex][4] || '0', 10);
+    await sheets.spreadsheets.values.update({
+      auth: authClient,
+      spreadsheetId: SPREADSHEET_ID,
+      range: `Usuarios!E${existingIndex + 1}:F${existingIndex + 1}`,
+      valueInputOption: 'USER_ENTERED',
+      resource: { values: [[currentCount + 1, new Date().toISOString()]] },
+    });
+  } else {
+    await sheets.spreadsheets.values.append({
+      auth: authClient,
+      spreadsheetId: SPREADSHEET_ID,
+      range: 'Usuarios!A:F',
+      valueInputOption: 'USER_ENTERED',
+      resource: {
+        values: [[
+          data.nome,
+          data.email,
+          data.telefone,
+          data.primeiraVez ? 'Sim' : 'Não',
+          1,
+          new Date().toISOString(),
+        ]],
+      },
+    });
+  }
+}
 
 app.post('/auth/login', (req, res) => {
   const { username, password } = req.body || {};
@@ -192,7 +262,7 @@ app.get('/auth/me', requireAdminAuth, (req, res) => {
 
 // ROTA PARA CRIAR O AGENDAMENTO
 app.post('/agendar', async (req, res) => {
-  const { nome, email, telefone, dataHora, sacerdote } = req.body;
+  const { nome, email, telefone, dataHora, sacerdote, primeiraVez } = req.body;
 
   if (!nome || !email || !telefone || !dataHora || !sacerdote) {
     return res.status(400).json({ error: 'Campos obrigatorios ausentes.' });
@@ -228,6 +298,26 @@ app.post('/agendar', async (req, res) => {
       calendarId,
       resource: event,
     });
+
+    // Write to Google Sheets (non-blocking — Sheets failure does not fail the booking)
+    try {
+      await appendToAgendamentosSheet(authClient, {
+        nome,
+        email: emailNormalizado,
+        telefone: telefoneNumerico,
+        sacerdote,
+        dataHora: startTime.toISOString(),
+        primeiraVez: primeiraVez || false,
+      });
+      await upsertUsuario(authClient, {
+        nome,
+        email: emailNormalizado,
+        telefone: telefoneNumerico,
+        primeiraVez: primeiraVez || false,
+      });
+    } catch (sheetsError) {
+      console.error('Sheets write failed (non-blocking):', sheetsError?.message);
+    }
 
     res.status(200).json({
       success: true,
