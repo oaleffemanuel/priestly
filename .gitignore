@@ -17,5 +17,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
+# Local database
+priestly.db
+priestly.db-*
+
 # OS files
 .DS_Store

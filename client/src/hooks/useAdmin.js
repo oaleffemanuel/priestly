@@ -12,6 +12,7 @@ export default function useAdmin() {
   const [loginLoading, setLoginLoading] = useState(false);
   const [period, setPeriod] = useState('month');
   const [filters, setFilters] = useState({ nome: '', email: '', telefone: '' });
+  const [refreshTick, setRefreshTick] = useState(0);
 
   const axiosConfig = useMemo(
     () => ({ headers: { Authorization: `Bearer ${token}` } }),
@@ -43,6 +44,21 @@ export default function useAdmin() {
     setToken('');
     setData(null);
   }, []);
+
+  const cancelAppointment = useCallback(async (eventId, calendarId) => {
+    if (!token) return false;
+    try {
+      await axios.post(`${API_BASE}/admin/cancelar`, { eventId, calendarId }, axiosConfig);
+      // Refresh data after cancel
+      setRefreshTick((t) => t + 1);
+      return true;
+    } catch (err) {
+      if (err?.response?.status === 401) {
+        logout();
+      }
+      return false;
+    }
+  }, [token, axiosConfig, logout]);
 
   useEffect(() => {
     if (!token) return;
@@ -82,7 +98,7 @@ export default function useAdmin() {
 
     fetchData();
     return () => { cancelled = true; };
-  }, [token, period, filters, axiosConfig, logout]);
+  }, [token, period, filters, axiosConfig, logout, refreshTick]);
 
   return {
     token,
@@ -97,5 +113,6 @@ export default function useAdmin() {
     setFilters,
     login,
     logout,
+    cancelAppointment,
   };
 }

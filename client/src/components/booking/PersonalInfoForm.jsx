@@ -9,9 +9,13 @@ export default function PersonalInfoForm({
   onChange,
   onSubmit,
   onBack,
+  onConnectGoogle,
   loading,
   submitError,
   validationErrors,
+  googleConnected,
+  googleLoading,
+  googleError,
 }) {
   const [touched, setTouched] = useState({});
 
@@ -86,6 +90,32 @@ export default function PersonalInfoForm({
             É sua primeira direção espiritual?
           </span>
         </label>
+
+        {!googleConnected && (
+          <div className="rounded-lg border border-warm-200 bg-warm-50 p-3">
+            <p className="text-xs text-warm-600 mb-2">
+              Conecte seu Google para salvar automaticamente no seu calendário pessoal (opcional).
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={onConnectGoogle}
+              loading={googleLoading}
+              className="rounded-lg w-full"
+            >
+              Conectar Google Calendar
+            </Button>
+            {googleError && (
+              <p className="text-xs text-red-500 mt-2">{googleError}</p>
+            )}
+          </div>
+        )}
+
+        {googleConnected && (
+          <p className="text-xs text-green-600 bg-green-50 rounded-lg px-4 py-2">
+            ✓ Google Calendar conectado — o agendamento será salvo no seu calendário pessoal.
+          </p>
+        )}
 
         {submitError && (
           <p className="text-sm text-red-500 bg-red-50 rounded-lg px-4 py-3">

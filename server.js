@@ -2,6 +2,8 @@ const express = require('express');
 const { google } = require('googleapis');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
+const path = require('path');
+const sqlite3 = require('sqlite3').verbose();
 require('dotenv').config();
 
 let fileCreds = {};
@@ -15,11 +17,109 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+const DB_PATH = process.env.SQLITE_DB_PATH || path.join(__dirname, 'priestly.db');
+const db = new sqlite3.Database(DB_PATH);
+
+function dbRun(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function onRun(err) {
+      if (err) return reject(err);
+      return resolve({ lastID: this.lastID, changes: this.changes });
+    });
+  });
+}
+
+function dbGet(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) return reject(err);
+      return resolve(row || null);
+    });
+  });
+}
+
+function dbAll(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) return reject(err);
+      return resolve(rows || []);
+    });
+  });
+}
+
+async function initializeLocalDatabase() {
+  await dbRun('PRAGMA journal_mode = WAL');
+  await dbRun('PRAGMA foreign_keys = ON');
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      nome TEXT NOT NULL,
+      email TEXT,
+      telefone TEXT NOT NULL UNIQUE,
+      primeira_vez INTEGER DEFAULT 0,
+      booking_count INTEGER DEFAULT 0,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL
+    )
+  `);
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS bookings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      calendar_id TEXT NOT NULL,
+      user_event_id TEXT,
+      user_google_sub TEXT,
+      user_google_email TEXT,
+      user_google_name TEXT,
+      nome TEXT NOT NULL,
+      email TEXT NOT NULL,
+      telefone TEXT NOT NULL,
+      sacerdote TEXT NOT NULL,
+      data_hora TEXT NOT NULL,
+      primeira_vez INTEGER DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      canceled_at TEXT
+    )
+  `);
+  await dbRun('CREATE INDEX IF NOT EXISTS idx_bookings_data_hora ON bookings(data_hora)');
+  await dbRun('CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(status)');
+  await dbRun('CREATE INDEX IF NOT EXISTS idx_bookings_email ON bookings(email)');
+  await dbRun('CREATE INDEX IF NOT EXISTS idx_bookings_telefone ON bookings(telefone)');
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS app_users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      google_sub TEXT NOT NULL UNIQUE,
+      email TEXT NOT NULL,
+      nome TEXT,
+      picture TEXT,
+      last_login_at TEXT NOT NULL
+    )
+  `);
+
+  const alterStatements = [
+    'ALTER TABLE bookings ADD COLUMN user_event_id TEXT',
+    'ALTER TABLE bookings ADD COLUMN user_google_sub TEXT',
+    'ALTER TABLE bookings ADD COLUMN user_google_email TEXT',
+    'ALTER TABLE bookings ADD COLUMN user_google_name TEXT'
+  ];
+  for (const stmt of alterStatements) {
+    try {
+      await dbRun(stmt);
+    } catch (error) {
+      if (!String(error?.message || '').includes('duplicate column name')) throw error;
+    }
+  }
+
+  await dbRun('CREATE INDEX IF NOT EXISTS idx_bookings_user_sub ON bookings(user_google_sub)');
+}
+
 const PRIMARY_CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID || fileCreds.calendar_id;
 const SECONDARY_CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID_PADRE2 || fileCreds.calendar_id_padre2 || null;
 const SPREADSHEET_ID = process.env.GOOGLE_SPREADSHEET_ID || fileCreds.spreadsheet_id || null;
 const GOOGLE_CLIENT_EMAIL = process.env.GOOGLE_CLIENT_EMAIL || fileCreds.client_email;
 const GOOGLE_PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || fileCreds.private_key || '').replace(/\\n/g, '\n');
+const GOOGLE_OAUTH_CLIENT_ID = process.env.GOOGLE_OAUTH_CLIENT_ID || '';
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-only-change-me';
@@ -27,6 +127,7 @@ const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '8h';
 const SLOT_INTERVAL_MINUTES = 20;
 const BUSINESS_START_HOUR = 8;
 const BUSINESS_END_HOUR = 20;
+const BUSINESS_END_MINUTE = 40; // Last slot at 20:40
 const LUNCH_START_MINUTES = 13 * 60;
 const LUNCH_END_MINUTES = 14 * 60 + 40;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -38,6 +139,16 @@ if (!GOOGLE_CLIENT_EMAIL || !GOOGLE_PRIVATE_KEY || !PRIMARY_CALENDAR_ID) {
   console.error('Configuração ausente. Defina GOOGLE_CLIENT_EMAIL, GOOGLE_PRIVATE_KEY e GOOGLE_CALENDAR_ID no .env.');
   process.exit(1);
 }
+
+// Startup config log (safe — no secrets)
+console.log('=== PRIESTLY CONFIG ===');
+console.log('Service Account:', GOOGLE_CLIENT_EMAIL);
+console.log('Padre 1 Calendar:', PRIMARY_CALENDAR_ID);
+console.log('Padre 2 Calendar:', SECONDARY_CALENDAR_ID || '(usando calendario do Padre 1)');
+console.log('Spreadsheet:', SPREADSHEET_ID || '(desabilitado)');
+console.log('Admin User:', ADMIN_USERNAME);
+console.log('OAuth Client ID:', GOOGLE_OAUTH_CLIENT_ID ? `${GOOGLE_OAUTH_CLIENT_ID.slice(0, 20)}...` : '(nao configurado)');
+console.log('======================');
 
 function createAdminToken(username) {
   return jwt.sign({ username, role: 'admin' }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
@@ -56,6 +167,61 @@ function requireAdminAuth(req, res, next) {
     return next();
   } catch (error) {
     return res.status(401).json({ error: 'Token invalido ou expirado.' });
+  }
+}
+
+async function getGoogleUserFromAccessToken(accessToken) {
+  const userAuth = new google.auth.OAuth2(GOOGLE_OAUTH_CLIENT_ID || undefined);
+  userAuth.setCredentials({ access_token: String(accessToken || '') });
+  try {
+    const response = await oauth2Api.userinfo.get({ auth: userAuth });
+    const data = response.data || {};
+
+    if (!data.id || !data.email) {
+      throw new Error('Google user info ausente para o token informado.');
+    }
+
+    return {
+      googleSub: String(data.id),
+      email: String(data.email).toLowerCase(),
+      nome: data.name ? String(data.name) : '',
+      picture: data.picture ? String(data.picture) : ''
+    };
+  } catch (error) {
+    const tokenInfo = await oauth2Api.tokeninfo({ access_token: String(accessToken || '') });
+    const data = tokenInfo.data || {};
+    if (!data.user_id || !data.email) {
+      throw new Error('Token Google sem escopos de perfil/email. Reconecte sua conta Google.');
+    }
+
+    return {
+      googleSub: String(data.user_id),
+      email: String(data.email).toLowerCase(),
+      nome: '',
+      picture: ''
+    };
+  }
+}
+
+async function requireGoogleUserAuth(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Nao autenticado com Google.' });
+  }
+
+  const accessToken = authHeader.replace('Bearer ', '').trim();
+  if (!accessToken) {
+    return res.status(401).json({ error: 'Token Google ausente.' });
+  }
+
+  try {
+    const googleUser = await getGoogleUserFromAccessToken(accessToken);
+    await upsertAppUser(googleUser);
+    req.googleUser = googleUser;
+    req.googleAccessToken = accessToken;
+    return next();
+  } catch (error) {
+    return res.status(401).json({ error: 'Token Google invalido ou expirado.' });
   }
 }
 
@@ -78,10 +244,10 @@ function generateTimeSlots() {
 
   for (let hour = BUSINESS_START_HOUR; hour <= BUSINESS_END_HOUR; hour++) {
     for (let minute = 0; minute < 60; minute += SLOT_INTERVAL_MINUTES) {
-      if (hour === BUSINESS_END_HOUR && minute > 40) continue;
+      if (hour === BUSINESS_END_HOUR && minute > BUSINESS_END_MINUTE) continue;
 
       const totalMinutes = hour * 60 + minute;
-      if (totalMinutes >= LUNCH_START_MINUTES && totalMinutes <= LUNCH_END_MINUTES) {
+      if (totalMinutes >= LUNCH_START_MINUTES && totalMinutes < LUNCH_END_MINUTES) {
         continue;
       }
 
@@ -159,6 +325,142 @@ function getDateRangeByPeriod(period = 'month', referenceDateRaw) {
   return { start, end, period: 'month' };
 }
 
+async function saveLocalBooking(data) {
+  const nowIso = new Date().toISOString();
+  await dbRun(
+    `INSERT OR REPLACE INTO bookings (
+      event_id, calendar_id, user_event_id, user_google_sub, user_google_email, user_google_name, nome, email, telefone, sacerdote, data_hora, primeira_vez, status, created_at, canceled_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL)`,
+    [
+      data.eventId,
+      data.calendarId,
+      data.userEventId || null,
+      data.userGoogleSub || null,
+      data.userGoogleEmail || null,
+      data.userGoogleName || null,
+      data.nome,
+      data.email,
+      data.telefone,
+      data.sacerdote,
+      data.dataHora,
+      data.primeiraVez ? 1 : 0,
+      nowIso
+    ]
+  );
+}
+
+async function upsertLocalUser(data) {
+  const nowIso = new Date().toISOString();
+  await dbRun(
+    `INSERT INTO users (nome, email, telefone, primeira_vez, booking_count, first_seen_at, last_seen_at)
+     VALUES (?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(telefone) DO UPDATE SET
+       nome = excluded.nome,
+       email = excluded.email,
+       primeira_vez = users.primeira_vez,
+       booking_count = users.booking_count + 1,
+       last_seen_at = excluded.last_seen_at`,
+    [
+      data.nome,
+      data.email,
+      data.telefone,
+      data.primeiraVez ? 1 : 0,
+      nowIso,
+      nowIso
+    ]
+  );
+}
+
+async function upsertAppUser(data) {
+  await dbRun(
+    `INSERT INTO app_users (google_sub, email, nome, picture, last_login_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(google_sub) DO UPDATE SET
+       email = excluded.email,
+       nome = excluded.nome,
+       picture = excluded.picture,
+       last_login_at = excluded.last_login_at`,
+    [
+      data.googleSub,
+      data.email,
+      data.nome || null,
+      data.picture || null,
+      new Date().toISOString()
+    ]
+  );
+}
+
+async function markBookingAsCanceled(eventId, calendarId) {
+  await dbRun(
+    `UPDATE bookings
+      SET status = 'canceled', canceled_at = ?
+      WHERE event_id = ? AND calendar_id = ?`,
+    [new Date().toISOString(), eventId, calendarId]
+  );
+}
+
+async function getDashboardDataFromDb({ start, end, period, nome, email, telefone }) {
+  const nomeFilter = normalizeText(nome);
+  const emailFilter = normalizeText(email);
+  const telefoneFilter = String(telefone || '').replace(/\D/g, '');
+
+  const rows = await dbAll(
+    `SELECT event_id AS id, calendar_id AS calendarId, nome, email, telefone, sacerdote, data_hora AS dataHora, primeira_vez AS primeiraVez
+     FROM bookings
+     WHERE status = 'active'
+       AND data_hora >= ?
+       AND data_hora < ?
+       AND (? = '' OR lower(nome) LIKE '%' || ? || '%')
+       AND (? = '' OR lower(email) LIKE '%' || ? || '%')
+       AND (? = '' OR telefone LIKE '%' || ? || '%')
+     ORDER BY data_hora ASC`,
+    [
+      start.toISOString(),
+      end.toISOString(),
+      nomeFilter,
+      nomeFilter,
+      emailFilter,
+      emailFilter,
+      telefoneFilter,
+      telefoneFilter
+    ]
+  );
+
+  const byPriest = {
+    [PRIEST_A]: 0,
+    [PRIEST_B]: 0
+  };
+
+  const personCounter = new Map();
+  rows.forEach((item) => {
+    byPriest[item.sacerdote] = (byPriest[item.sacerdote] || 0) + 1;
+    const uniqueKey = item.email || item.telefone || normalizeText(item.nome);
+    const prev = personCounter.get(uniqueKey) || {
+      nome: item.nome,
+      email: item.email,
+      telefone: item.telefone,
+      total: 0
+    };
+    prev.total += 1;
+    personCounter.set(uniqueKey, prev);
+  });
+
+  return {
+    meta: {
+      period,
+      start: start.toISOString(),
+      end: end.toISOString()
+    },
+    totals: {
+      direcoesNoPeriodo: rows.length,
+      pessoasUnicas: personCounter.size
+    },
+    byPriest,
+    peopleRanking: Array.from(personCounter.values()).sort((a, b) => b.total - a.total),
+    appointments: rows
+  };
+}
+
 // Configuração da Autenticação (A mesma que funcionou no teste!)
 const auth = new google.auth.GoogleAuth({
   credentials: {
@@ -173,6 +475,14 @@ const auth = new google.auth.GoogleAuth({
 
 const calendar = google.calendar({ version: 'v3' });
 const sheets = google.sheets({ version: 'v4' });
+const oauth2Api = google.oauth2({ version: 'v2' });
+
+initializeLocalDatabase()
+  .then(() => console.log(`🗄️ SQLite inicializado em: ${DB_PATH}`))
+  .catch((error) => {
+    console.error('Falha ao inicializar SQLite:', error?.message || error);
+    process.exit(1);
+  });
 
 async function appendToAgendamentosSheet(authClient, data) {
   if (!SPREADSHEET_ID) return;
@@ -260,20 +570,204 @@ app.get('/auth/me', requireAdminAuth, (req, res) => {
   res.json({ username: req.admin.username, role: req.admin.role });
 });
 
+app.get('/auth/google/session', requireGoogleUserAuth, async (req, res) => {
+  res.json({
+    authenticated: true,
+    user: {
+      sub: req.googleUser.googleSub,
+      email: req.googleUser.email,
+      name: req.googleUser.nome || '',
+      picture: req.googleUser.picture || ''
+    }
+  });
+});
+
+app.get('/minhas-direcoes', requireGoogleUserAuth, async (req, res) => {
+  try {
+    const rows = await dbAll(
+      `SELECT
+        event_id AS eventId,
+        user_event_id AS userEventId,
+        calendar_id AS calendarId,
+        nome,
+        email,
+        telefone,
+        sacerdote,
+        data_hora AS dataHora,
+        status
+      FROM bookings
+      WHERE user_google_sub = ?
+        AND status = 'active'
+      ORDER BY data_hora ASC`,
+      [req.googleUser.googleSub]
+    );
+    return res.json({ sessions: rows });
+  } catch (error) {
+    return res.status(500).json({
+      error: 'Erro ao buscar suas direcoes',
+      details: error?.message || 'Erro inesperado'
+    });
+  }
+});
+
+app.post('/minhas-direcoes/:eventId/cancelar', requireGoogleUserAuth, async (req, res) => {
+  const { eventId } = req.params;
+  try {
+    const booking = await dbGet(
+      `SELECT event_id, calendar_id, user_event_id, user_google_sub, status
+       FROM bookings
+       WHERE event_id = ?`,
+      [String(eventId)]
+    );
+
+    if (!booking || booking.user_google_sub !== req.googleUser.googleSub) {
+      return res.status(404).json({ error: 'Direcao nao encontrada para este usuario.' });
+    }
+    if (booking.status !== 'active') {
+      return res.status(400).json({ error: 'Direcao ja cancelada.' });
+    }
+
+    const priestAuth = await auth.getClient();
+    await calendar.events.delete({
+      auth: priestAuth,
+      calendarId: booking.calendar_id,
+      eventId: booking.event_id
+    });
+
+    if (booking.user_event_id) {
+      const userAuth = new google.auth.OAuth2(GOOGLE_OAUTH_CLIENT_ID || undefined);
+      userAuth.setCredentials({ access_token: req.googleAccessToken });
+      try {
+        await calendar.events.delete({
+          auth: userAuth,
+          calendarId: 'primary',
+          eventId: booking.user_event_id
+        });
+      } catch (error) {
+        // Non-blocking: user may have already removed event.
+      }
+    }
+
+    await markBookingAsCanceled(booking.event_id, booking.calendar_id);
+    return res.json({ success: true });
+  } catch (error) {
+    return res.status(500).json({
+      error: 'Erro ao cancelar direcao',
+      details: error?.message || 'Erro inesperado'
+    });
+  }
+});
+
+app.post('/minhas-direcoes/:eventId/reagendar', requireGoogleUserAuth, async (req, res) => {
+  const { eventId } = req.params;
+  const { novaDataHora } = req.body || {};
+  if (!novaDataHora) {
+    return res.status(400).json({ error: 'novaDataHora e obrigatorio.' });
+  }
+
+  const newStart = new Date(novaDataHora);
+  if (Number.isNaN(newStart.getTime())) {
+    return res.status(400).json({ error: 'novaDataHora invalida.' });
+  }
+  const newEnd = new Date(newStart.getTime() + 20 * 60000);
+
+  try {
+    const booking = await dbGet(
+      `SELECT event_id, calendar_id, user_event_id, user_google_sub, status
+       FROM bookings
+       WHERE event_id = ?`,
+      [String(eventId)]
+    );
+
+    if (!booking || booking.user_google_sub !== req.googleUser.googleSub) {
+      return res.status(404).json({ error: 'Direcao nao encontrada para este usuario.' });
+    }
+    if (booking.status !== 'active') {
+      return res.status(400).json({ error: 'Direcao ja cancelada.' });
+    }
+
+    const priestAuth = await auth.getClient();
+    await calendar.events.patch({
+      auth: priestAuth,
+      calendarId: booking.calendar_id,
+      eventId: booking.event_id,
+      resource: {
+        start: { dateTime: newStart.toISOString(), timeZone: 'America/Sao_Paulo' },
+        end: { dateTime: newEnd.toISOString(), timeZone: 'America/Sao_Paulo' }
+      },
+      sendUpdates: 'all',
+      sendNotifications: true
+    });
+
+    if (booking.user_event_id) {
+      const userAuth = new google.auth.OAuth2(GOOGLE_OAUTH_CLIENT_ID || undefined);
+      userAuth.setCredentials({ access_token: req.googleAccessToken });
+      await calendar.events.patch({
+        auth: userAuth,
+        calendarId: 'primary',
+        eventId: booking.user_event_id,
+        resource: {
+          start: { dateTime: newStart.toISOString(), timeZone: 'America/Sao_Paulo' },
+          end: { dateTime: newEnd.toISOString(), timeZone: 'America/Sao_Paulo' }
+        },
+        sendUpdates: 'none',
+        sendNotifications: false
+      });
+    }
+
+    await dbRun(
+      'UPDATE bookings SET data_hora = ? WHERE event_id = ?',
+      [newStart.toISOString(), booking.event_id]
+    );
+
+    return res.json({ success: true, dataHora: newStart.toISOString() });
+  } catch (error) {
+    return res.status(500).json({
+      error: 'Erro ao reagendar direcao',
+      details: error?.message || 'Erro inesperado'
+    });
+  }
+});
+
 // ROTA PARA CRIAR O AGENDAMENTO
 app.post('/agendar', async (req, res) => {
-  const { nome, email, telefone, dataHora, sacerdote, primeiraVez } = req.body;
+  const {
+    nome,
+    email,
+    telefone,
+    dataHora,
+    sacerdote,
+    primeiraVez,
+    googleAccessToken = ''
+  } = req.body;
 
-  if (!nome || !email || !telefone || !dataHora || !sacerdote) {
+  console.log('[AGENDAR] Recebido:', { nome, email: email ? '***' : '', telefone: telefone ? '***' : '', dataHora, sacerdote, primeiraVez, hasGoogleToken: Boolean(googleAccessToken) });
+
+  if (!nome || !telefone || !dataHora || !sacerdote) {
     return res.status(400).json({ error: 'Campos obrigatorios ausentes.' });
   }
 
-  const emailNormalizado = String(email).trim().toLowerCase();
-  const telefoneNumerico = String(telefone).replace(/\D/g, '');
+  // Resolve email: use provided email, or try Google token, or fail
+  let emailNormalizado = String(email || '').trim().toLowerCase();
+  let googleUser = null;
+  let userGoogleSub = '';
 
-  if (!EMAIL_REGEX.test(emailNormalizado)) {
-    return res.status(400).json({ error: 'Email invalido. Use o formato nome@dominio.com.' });
+  if (googleAccessToken) {
+    try {
+      googleUser = await getGoogleUserFromAccessToken(googleAccessToken);
+      await upsertAppUser(googleUser);
+      if (!emailNormalizado) emailNormalizado = googleUser.email;
+      userGoogleSub = googleUser.googleSub;
+    } catch (error) {
+      console.warn('[AGENDAR] Google token invalido, continuando com email do formulario:', error?.message);
+    }
   }
+
+  if (!emailNormalizado || !EMAIL_REGEX.test(emailNormalizado)) {
+    return res.status(400).json({ error: 'Email valido e obrigatorio.' });
+  }
+
+  const telefoneNumerico = String(telefone).replace(/\D/g, '');
 
   if (!WHATSAPP_REGEX.test(telefoneNumerico)) {
     return res.status(400).json({ error: 'WhatsApp invalido. Use DDD + 9 + 8 digitos (11 numeros).' });
@@ -283,26 +777,98 @@ app.post('/agendar', async (req, res) => {
 
   try {
     const authClient = await auth.getClient();
+    console.log('[AGENDAR] Google Auth OK. Criando evento no calendario:', calendarId);
+
     const startTime = new Date(dataHora);
-    const endTime = new Date(startTime.getTime() + 20 * 60000); // 20 minutos exatos
+    const endTime = new Date(startTime.getTime() + SLOT_INTERVAL_MINUTES * 60000);
+
+    const nomeFormatado = String(nome).trim();
+    const whatsappFormatado = `(${telefoneNumerico.slice(0, 2)}) ${telefoneNumerico.slice(2, 7)}-${telefoneNumerico.slice(7)}`;
 
     const event = {
-      summary: `DIREÇÃO: ${nome} (${sacerdote})`,
-      description: `📱 WhatsApp: ${telefoneNumerico}\n📧 Email: ${emailNormalizado}\nAgendado via Priestly App`,
+      summary: `Direção Espiritual - ${nomeFormatado}`,
+      description: [
+        `Nome: ${nomeFormatado}`,
+        `Email: ${emailNormalizado}`,
+        `WhatsApp: ${whatsappFormatado}`,
+        `Primeira vez: ${primeiraVez ? 'Sim' : 'Não'}`,
+        `Sacerdote: ${sacerdote}`,
+        '',
+        'Agendado via Priestly App'
+      ].join('\n'),
       start: { dateTime: startTime.toISOString(), timeZone: 'America/Sao_Paulo' },
       end: { dateTime: endTime.toISOString(), timeZone: 'America/Sao_Paulo' },
+      attendees: [
+        { email: emailNormalizado, displayName: nomeFormatado }
+      ],
+      guestsCanModify: false,
+      guestsCanSeeOtherGuests: false,
     };
 
-    await calendar.events.insert({
-      auth: authClient,
-      calendarId,
-      resource: event,
-    });
+    // sendUpdates: 'all' sends a Google Calendar invite email to the attendee
+    let createdEvent;
+    let attendeeInviteSent = true;
+    try {
+      createdEvent = await calendar.events.insert({
+        auth: authClient,
+        calendarId,
+        resource: event,
+        sendUpdates: 'all',
+      });
+      console.log('[AGENDAR] Evento criado COM convite por email:', createdEvent.data?.id);
+    } catch (inviteError) {
+      // Service accounts on free Google accounts may not be able to send invites.
+      // Fallback: create event without attendees.
+      console.warn('[AGENDAR] Falha ao criar com convite (tentando sem attendees):', inviteError?.message);
+      attendeeInviteSent = false;
+      const eventNoAttendees = { ...event };
+      delete eventNoAttendees.attendees;
+      createdEvent = await calendar.events.insert({
+        auth: authClient,
+        calendarId,
+        resource: eventNoAttendees,
+        sendUpdates: 'none',
+      });
+      console.log('[AGENDAR] Evento criado SEM convite (fallback):', createdEvent.data?.id);
+    }
 
-    // Write to Google Sheets (non-blocking — Sheets failure does not fail the booking)
+    // Try to create event on user's personal Google Calendar (non-blocking)
+    let userCalendarEventId = '';
+    let userCalendarSyncWarning;
+    if (googleAccessToken) {
+      try {
+        const userAuth = new google.auth.OAuth2(GOOGLE_OAUTH_CLIENT_ID || undefined);
+        userAuth.setCredentials({ access_token: String(googleAccessToken) });
+        const userEvent = await calendar.events.insert({
+          auth: userAuth,
+          calendarId: 'primary',
+          resource: {
+            summary: `Direção Espiritual com ${sacerdote}`,
+            description: `Agendamento Priestly\nSacerdote: ${sacerdote}\nNome: ${nomeFormatado}\nContato: ${emailNormalizado}`,
+            start: { dateTime: startTime.toISOString(), timeZone: 'America/Sao_Paulo' },
+            end: { dateTime: endTime.toISOString(), timeZone: 'America/Sao_Paulo' },
+            extendedProperties: {
+              private: {
+                priestlyPriestEventId: createdEvent.data?.id || '',
+                priestlyPriestCalendarId: calendarId
+              }
+            }
+          },
+          sendUpdates: 'none',
+          sendNotifications: false
+        });
+        userCalendarEventId = userEvent.data?.id || '';
+        console.log('[AGENDAR] Evento criado no calendario pessoal do usuario:', userCalendarEventId);
+      } catch (userCalendarError) {
+        console.warn('[AGENDAR] Falha ao criar evento no calendario pessoal (nao-bloqueante):', userCalendarError?.message);
+        userCalendarSyncWarning = 'Nao foi possivel salvar no seu Google Calendar pessoal, mas o agendamento foi criado com sucesso.';
+      }
+    }
+
+    // Write to Google Sheets (non-blocking)
     try {
       await appendToAgendamentosSheet(authClient, {
-        nome,
+        nome: nomeFormatado,
         email: emailNormalizado,
         telefone: telefoneNumerico,
         sacerdote,
@@ -310,26 +876,110 @@ app.post('/agendar', async (req, res) => {
         primeiraVez: primeiraVez || false,
       });
       await upsertUsuario(authClient, {
-        nome,
+        nome: nomeFormatado,
         email: emailNormalizado,
         telefone: telefoneNumerico,
         primeiraVez: primeiraVez || false,
       });
     } catch (sheetsError) {
-      console.error('Sheets write failed (non-blocking):', sheetsError?.message);
+      console.warn('[AGENDAR] Sheets write failed (non-blocking):', sheetsError?.message);
     }
+
+    // Write to local SQLite (non-blocking)
+    try {
+      await saveLocalBooking({
+        eventId: createdEvent.data?.id || '',
+        calendarId,
+        userEventId: userCalendarEventId,
+        userGoogleSub: userGoogleSub,
+        userGoogleEmail: emailNormalizado,
+        userGoogleName: googleUser?.nome || nomeFormatado,
+        nome: nomeFormatado,
+        email: emailNormalizado,
+        telefone: telefoneNumerico,
+        sacerdote,
+        dataHora: startTime.toISOString(),
+        primeiraVez: primeiraVez || false
+      });
+      await upsertLocalUser({
+        nome: nomeFormatado,
+        email: emailNormalizado,
+        telefone: telefoneNumerico,
+        primeiraVez: primeiraVez || false
+      });
+      console.log('[AGENDAR] Salvo no SQLite com sucesso.');
+    } catch (dbError) {
+      console.warn('[AGENDAR] SQLite write failed (non-blocking):', dbError?.message || dbError);
+    }
+
+    console.log('[AGENDAR] Agendamento concluido com sucesso para:', nomeFormatado);
+
+    // Generate a "Add to Google Calendar" link as fallback if invite wasn't sent
+    const gcalLink = !attendeeInviteSent
+      ? `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(`Direção Espiritual com ${sacerdote}`)}&dates=${startTime.toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '')}/${endTime.toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '')}&details=${encodeURIComponent(`Sacerdote: ${sacerdote}\nAgendado via Priestly App`)}`
+      : undefined;
 
     res.status(200).json({
       success: true,
+      booking: {
+        eventId: createdEvent.data?.id || '',
+        calendarId,
+        userCalendarEventId,
+        userGoogleSub,
+        nome: nomeFormatado,
+        email: emailNormalizado,
+        telefone: telefoneNumerico,
+        sacerdote,
+        dataHora: startTime.toISOString()
+      },
+      attendeeInviteSent,
+      gcalLink,
+      userCalendarSynced: Boolean(userCalendarEventId),
+      userCalendarSyncWarning,
       calendarUsed: calendarId,
       warning: sacerdote === PRIEST_B && !SECONDARY_CALENDAR_ID
         ? `Agenda de ${PRIEST_B} nao configurada; usando agenda principal.`
         : undefined
     });
   } catch (error) {
-    console.error('Erro ao criar agendamento:', error?.message || error);
+    console.error('[AGENDAR] ERRO ao criar agendamento:', error?.message || error);
     res.status(500).json({
       error: 'Erro ao criar agendamento',
+      details: error?.message || 'Erro inesperado'
+    });
+  }
+});
+
+app.post('/cancelar', async (req, res) => {
+  const { eventId, calendarId } = req.body || {};
+
+  if (!eventId || !calendarId) {
+    return res.status(400).json({ error: 'eventId e calendarId sao obrigatorios para cancelar.' });
+  }
+
+  try {
+    const authClient = await auth.getClient();
+    await calendar.events.delete({
+      auth: authClient,
+      calendarId: String(calendarId),
+      eventId: String(eventId)
+    });
+
+    try {
+      await markBookingAsCanceled(String(eventId), String(calendarId));
+    } catch (dbError) {
+      console.error('SQLite cancel update failed (non-blocking):', dbError?.message || dbError);
+    }
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    const code = error?.code || error?.response?.status;
+    if (code === 404) {
+      return res.status(404).json({ error: 'Agendamento nao encontrado ou ja cancelado.' });
+    }
+    console.error('Erro ao cancelar agendamento:', error?.message || error);
+    return res.status(500).json({
+      error: 'Erro ao cancelar agendamento',
       details: error?.message || 'Erro inesperado'
     });
   }
@@ -348,7 +998,7 @@ app.get('/disponibilidade', async (req, res) => {
   try {
     // Horario comercial local (America/Sao_Paulo), convertido para UTC.
     const timeMin = new Date(`${data}T08:00:00-03:00`).toISOString();
-    const timeMax = new Date(`${data}T21:00:00-03:00`).toISOString();
+    const timeMax = new Date(`${data}T21:20:00-03:00`).toISOString();
 
     // Consulta apenas a agenda do sacerdote escolhido.
     const response = await calendar.freebusy.query({
@@ -396,93 +1046,18 @@ app.get('/disponibilidade', async (req, res) => {
 app.get('/admin/agendamentos', requireAdminAuth, async (req, res) => {
   const { period = 'month', referenceDate, nome = '', email = '', telefone = '' } = req.query;
   const { start, end, period: periodResolved } = getDateRangeByPeriod(period, referenceDate);
-
-  const calendarsToRead = [
-    { id: PRIMARY_CALENDAR_ID, sacerdote: PRIEST_A },
-    SECONDARY_CALENDAR_ID ? { id: SECONDARY_CALENDAR_ID, sacerdote: PRIEST_B } : null
-  ].filter(Boolean);
-
   try {
-    const authClient = await auth.getClient();
-    const eventsByCalendar = await Promise.all(
-      calendarsToRead.map(async ({ id, sacerdote }) => {
-        const response = await calendar.events.list({
-          auth: authClient,
-          calendarId: id,
-          timeMin: start.toISOString(),
-          timeMax: end.toISOString(),
-          singleEvents: true,
-          orderBy: 'startTime',
-          maxResults: 2500
-        });
-        return { sacerdote, calendarId: id, items: response.data.items || [] };
-      })
-    );
-
-    const flattened = eventsByCalendar.flatMap(({ sacerdote, calendarId, items }) =>
-      items.map((event) => {
-        const parsedSummary = parseSummary(event.summary || '');
-        const nomeContato = parsedSummary.nome || 'Sem nome';
-        const sacerdoteEvento = parsedSummary.sacerdote || sacerdote || getPriestByCalendarId(calendarId);
-        const emailContato = parseDescriptionField(event.description || '', 'Email').toLowerCase();
-        const telefoneContato = parseDescriptionField(event.description || '', 'WhatsApp').replace(/\D/g, '');
-        const startDateTime = event.start?.dateTime || event.start?.date || '';
-
-        return {
-          id: event.id,
-          nome: nomeContato,
-          email: emailContato,
-          telefone: telefoneContato,
-          sacerdote: sacerdoteEvento,
-          dataHora: startDateTime,
-          calendarId
-        };
-      })
-    );
-
-    const nomeFilter = normalizeText(nome);
-    const emailFilter = normalizeText(email);
-    const telefoneFilter = String(telefone).replace(/\D/g, '');
-
-    const filtered = flattened.filter((item) => {
-      const nomeOk = !nomeFilter || normalizeText(item.nome).includes(nomeFilter);
-      const emailOk = !emailFilter || normalizeText(item.email).includes(emailFilter);
-      const telefoneOk = !telefoneFilter || item.telefone.includes(telefoneFilter);
-      return nomeOk && emailOk && telefoneOk;
+    const dashboardData = await getDashboardDataFromDb({
+      start,
+      end,
+      period: periodResolved,
+      nome,
+      email,
+      telefone
     });
-
-    const byPriest = {
-      [PRIEST_A]: 0,
-      [PRIEST_B]: 0
-    };
-
-    const personCounter = new Map();
-    filtered.forEach((item) => {
-      byPriest[item.sacerdote] = (byPriest[item.sacerdote] || 0) + 1;
-      const uniqueKey = item.email || item.telefone || normalizeText(item.nome);
-      const prev = personCounter.get(uniqueKey) || { nome: item.nome, email: item.email, telefone: item.telefone, total: 0 };
-      prev.total += 1;
-      personCounter.set(uniqueKey, prev);
-    });
-
-    const peopleRanking = Array.from(personCounter.values()).sort((a, b) => b.total - a.total);
-
-    res.json({
-      meta: {
-        period: periodResolved,
-        start: start.toISOString(),
-        end: end.toISOString()
-      },
-      totals: {
-        direcoesNoPeriodo: filtered.length,
-        pessoasUnicas: personCounter.size
-      },
-      byPriest,
-      peopleRanking,
-      appointments: filtered.sort((a, b) => new Date(a.dataHora) - new Date(b.dataHora))
-    });
+    res.json(dashboardData);
   } catch (error) {
-    console.error('Erro ao montar painel admin:', error?.message || error);
+    console.error('Erro ao montar painel admin via SQLite:', error?.message || error);
     res.status(500).json({
       error: 'Erro ao buscar dados do painel admin',
       details: error?.message || 'Erro inesperado'
@@ -490,4 +1065,211 @@ app.get('/admin/agendamentos', requireAdminAuth, async (req, res) => {
   }
 });
 
-app.listen(3001, () => console.log('🔥 Priestly Backend rodando na porta 3001'));
+// Health check
+app.get('/health', async (req, res) => {
+  let googleAuthOk = false;
+  try {
+    await auth.getClient();
+    googleAuthOk = true;
+  } catch (error) {
+    console.error('[HEALTH] Google Auth falhou:', error?.message);
+  }
+  res.json({ ok: true, googleAuth: googleAuthOk, timestamp: new Date().toISOString() });
+});
+
+// Debug config (non-sensitive)
+app.get('/debug/config', (req, res) => {
+  const mask = (id) => id ? `${id.slice(0, 12)}...@${id.split('@').pop()}` : null;
+  res.json({
+    serviceAccount: GOOGLE_CLIENT_EMAIL,
+    priests: [
+      { name: PRIEST_A, calendarId: mask(PRIMARY_CALENDAR_ID) },
+      { name: PRIEST_B, calendarId: mask(SECONDARY_CALENDAR_ID) || `(fallback: ${mask(PRIMARY_CALENDAR_ID)})` }
+    ],
+    oauthConfigured: Boolean(GOOGLE_OAUTH_CLIENT_ID),
+    sheetsConfigured: Boolean(SPREADSHEET_ID),
+    slotMinutes: SLOT_INTERVAL_MINUTES,
+    businessHours: `${BUSINESS_START_HOUR}:00 - ${BUSINESS_END_HOUR}:${BUSINESS_END_MINUTE}`,
+    lunchBreak: '13:00 - 14:40',
+  });
+});
+
+// Email-based appointment lookup (no Google auth required)
+// Tries SQLite first, falls back to Google Calendar search
+app.get('/minhas-direcoes-email', async (req, res) => {
+  const { email } = req.query;
+  if (!email || !EMAIL_REGEX.test(String(email).trim().toLowerCase())) {
+    return res.status(400).json({ error: 'Email valido e obrigatorio.' });
+  }
+
+  const emailNorm = String(email).trim().toLowerCase();
+  console.log('[MINHAS-DIRECOES-EMAIL] Buscando para:', emailNorm);
+
+  try {
+    // 1. Try SQLite first
+    const dbRows = await dbAll(
+      `SELECT
+        event_id AS eventId,
+        calendar_id AS calendarId,
+        nome,
+        email,
+        telefone,
+        sacerdote,
+        data_hora AS dataHora,
+        primeira_vez AS primeiraVez,
+        status
+      FROM bookings
+      WHERE lower(email) = ?
+        AND status = 'active'
+        AND data_hora >= ?
+      ORDER BY data_hora ASC`,
+      [emailNorm, new Date().toISOString()]
+    );
+
+    if (dbRows.length > 0) {
+      console.log('[MINHAS-DIRECOES-EMAIL] Encontrados', dbRows.length, 'resultados no SQLite');
+      return res.json({ sessions: dbRows, source: 'database' });
+    }
+
+    // 2. Fallback: search Google Calendar events directly
+    console.log('[MINHAS-DIRECOES-EMAIL] Nenhum resultado no SQLite, buscando no Google Calendar...');
+    const authClient = await auth.getClient();
+    const now = new Date();
+    const sixMonthsFromNow = new Date(now);
+    sixMonthsFromNow.setMonth(sixMonthsFromNow.getMonth() + 6);
+
+    const calendarIds = [PRIMARY_CALENDAR_ID];
+    if (SECONDARY_CALENDAR_ID && SECONDARY_CALENDAR_ID !== PRIMARY_CALENDAR_ID) {
+      calendarIds.push(SECONDARY_CALENDAR_ID);
+    }
+
+    const gcalSessions = [];
+    for (const calId of calendarIds) {
+      try {
+        const eventsResponse = await calendar.events.list({
+          auth: authClient,
+          calendarId: calId,
+          timeMin: now.toISOString(),
+          timeMax: sixMonthsFromNow.toISOString(),
+          singleEvents: true,
+          orderBy: 'startTime',
+          q: emailNorm,
+        });
+
+        const events = eventsResponse.data?.items || [];
+        const priestName = getPriestByCalendarId(calId);
+
+        for (const ev of events) {
+          // Match by attendee email or description containing the email
+          const isAttendee = (ev.attendees || []).some(
+            (a) => String(a.email || '').toLowerCase() === emailNorm
+          );
+          const inDescription = String(ev.description || '').toLowerCase().includes(emailNorm);
+
+          if (isAttendee || inDescription) {
+            const nome = parseDescriptionField(ev.description, 'Nome') || ev.summary?.replace(/^Direção Espiritual\s*-\s*/i, '') || '';
+            const telefone = parseDescriptionField(ev.description, 'WhatsApp') || '';
+            const primeiraVezStr = parseDescriptionField(ev.description, 'Primeira vez');
+
+            gcalSessions.push({
+              eventId: ev.id,
+              calendarId: calId,
+              nome: nome.trim(),
+              email: emailNorm,
+              telefone: telefone.replace(/\D/g, ''),
+              sacerdote: priestName,
+              dataHora: ev.start?.dateTime || ev.start?.date || '',
+              primeiraVez: primeiraVezStr === 'Sim' ? 1 : 0,
+              status: 'active',
+            });
+          }
+        }
+      } catch (calError) {
+        console.warn('[MINHAS-DIRECOES-EMAIL] Erro ao buscar calendario', calId.slice(0, 12) + '...:', calError?.message);
+      }
+    }
+
+    console.log('[MINHAS-DIRECOES-EMAIL] Encontrados', gcalSessions.length, 'resultados no Google Calendar');
+    return res.json({ sessions: gcalSessions, source: 'google_calendar' });
+  } catch (error) {
+    console.error('[MINHAS-DIRECOES-EMAIL] Erro:', error?.message);
+    return res.status(500).json({ error: 'Erro ao buscar suas direcoes.' });
+  }
+});
+
+// Email-based cancellation (no Google auth required)
+app.post('/cancelar-por-email', async (req, res) => {
+  const { eventId, email } = req.body || {};
+
+  if (!eventId || !email) {
+    return res.status(400).json({ error: 'eventId e email sao obrigatorios.' });
+  }
+
+  const emailNorm = String(email).trim().toLowerCase();
+
+  try {
+    const booking = await dbGet(
+      `SELECT event_id, calendar_id, user_event_id, email, status
+       FROM bookings WHERE event_id = ?`,
+      [String(eventId)]
+    );
+
+    if (!booking || booking.email.toLowerCase() !== emailNorm) {
+      return res.status(404).json({ error: 'Agendamento nao encontrado para este email.' });
+    }
+    if (booking.status !== 'active') {
+      return res.status(400).json({ error: 'Agendamento ja cancelado.' });
+    }
+
+    const authClient = await auth.getClient();
+    await calendar.events.delete({
+      auth: authClient,
+      calendarId: booking.calendar_id,
+      eventId: booking.event_id
+    });
+
+    await markBookingAsCanceled(booking.event_id, booking.calendar_id);
+    console.log('[CANCELAR-EMAIL] Cancelado:', booking.event_id, 'por', emailNorm);
+    return res.json({ success: true });
+  } catch (error) {
+    const code = error?.code || error?.response?.status;
+    if (code === 404) {
+      await markBookingAsCanceled(String(eventId), '');
+      return res.json({ success: true, note: 'Evento ja removido do calendario.' });
+    }
+    console.error('[CANCELAR-EMAIL] Erro:', error?.message);
+    return res.status(500).json({ error: 'Erro ao cancelar agendamento.' });
+  }
+});
+
+// Admin cancel endpoint
+app.post('/admin/cancelar', requireAdminAuth, async (req, res) => {
+  const { eventId, calendarId } = req.body || {};
+
+  if (!eventId || !calendarId) {
+    return res.status(400).json({ error: 'eventId e calendarId sao obrigatorios.' });
+  }
+
+  try {
+    const authClient = await auth.getClient();
+    await calendar.events.delete({
+      auth: authClient,
+      calendarId: String(calendarId),
+      eventId: String(eventId)
+    });
+    await markBookingAsCanceled(String(eventId), String(calendarId));
+    console.log('[ADMIN-CANCELAR] Cancelado:', eventId);
+    return res.json({ success: true });
+  } catch (error) {
+    const code = error?.code || error?.response?.status;
+    if (code === 404) {
+      await markBookingAsCanceled(String(eventId), String(calendarId));
+      return res.json({ success: true, note: 'Evento ja removido do calendario.' });
+    }
+    console.error('[ADMIN-CANCELAR] Erro:', error?.message);
+    return res.status(500).json({ error: 'Erro ao cancelar agendamento.' });
+  }
+});
+
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => console.log(`🔥 Priestly Backend rodando na porta ${PORT}`));

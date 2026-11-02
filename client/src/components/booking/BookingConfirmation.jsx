@@ -1,9 +1,18 @@
 import React from 'react';
-import { CheckCircle, CalendarCheck } from 'lucide-react';
+import { CheckCircle, CalendarCheck, ExternalLink } from 'lucide-react';
 import Button from '../ui/Button';
 import { formatDateBR } from '../../utils/formatters';
 
-export default function BookingConfirmation({ priest, date, time, name, onReset }) {
+export default function BookingConfirmation({
+  priest,
+  date,
+  time,
+  name,
+  onReset,
+  googleConnected = false,
+  attendeeInviteSent = false,
+  gcalLink = null,
+}) {
   return (
     <div className="text-center py-6 sm:py-10 max-w-md mx-auto">
       <div className="flex justify-center mb-5">
@@ -19,7 +28,7 @@ export default function BookingConfirmation({ priest, date, time, name, onReset 
         Seu horário foi reservado com sucesso.
       </p>
 
-      <div className="bg-warm-50 rounded-xl p-5 text-left mb-8 border border-warm-100">
+      <div className="bg-warm-50 rounded-xl p-5 text-left mb-6 border border-warm-100">
         <div className="flex items-center gap-2 mb-4">
           <CalendarCheck size={18} className="text-accent" />
           <span className="font-bold text-warm-800 text-sm">Resumo do agendamento</span>
@@ -45,9 +54,36 @@ export default function BookingConfirmation({ priest, date, time, name, onReset 
         </div>
       </div>
 
-      <Button onClick={onReset} variant="secondary">
-        Agendar outro horário
-      </Button>
+      {/* Invite status */}
+      {attendeeInviteSent ? (
+        <p className="text-sm text-green-700 bg-green-50 rounded-lg px-4 py-3 mb-4 text-left">
+          Você receberá um convite por e-mail com os detalhes do agendamento.
+        </p>
+      ) : gcalLink ? (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 mb-4 text-left">
+          <p className="text-sm text-amber-800 mb-2">
+            Adicione manualmente ao seu Google Calendar:
+          </p>
+          <a
+            href={gcalLink}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-accent hover:text-accent-dark"
+          >
+            <ExternalLink size={14} />
+            Adicionar ao Google Calendar
+          </a>
+        </div>
+      ) : null}
+
+      <div className="flex flex-col gap-3">
+        <p className="text-sm text-warm-600 text-left mb-1">
+          Você pode consultar e cancelar em "Minhas direções" usando seu e-mail.
+        </p>
+        <Button onClick={onReset} variant="secondary" className="rounded-lg">
+          Agendar outro horário
+        </Button>
+      </div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { LogOut, Loader2, ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { LogOut, Loader2, ChevronLeft, ChevronRight, X, Trash2 } from 'lucide-react';
 import Card from '../ui/Card';
 import { formatDateTimeBR, formatWhatsApp } from '../../utils/formatters';
 
@@ -42,9 +42,11 @@ export default function AdminDashboard({
   filters,
   onFiltersChange,
   onLogout,
+  onCancelAppointment,
 }) {
   const [rankingPage, setRankingPage] = useState(1);
   const [appointmentsPage, setAppointmentsPage] = useState(1);
+  const [cancelingId, setCancelingId] = useState(null);
 
   const ranking = data?.peopleRanking || [];
   const appointments = data?.appointments || [];
@@ -61,7 +63,6 @@ export default function AdminDashboard({
     appointmentsPage * PAGE_SIZE
   );
 
-  // Reset pages when data changes
   const handlePeriodChange = (value) => {
     setRankingPage(1);
     setAppointmentsPage(1);
@@ -72,6 +73,19 @@ export default function AdminDashboard({
     setRankingPage(1);
     setAppointmentsPage(1);
     onFiltersChange(value);
+  };
+
+  const handleCancel = async (item) => {
+    const confirmed = window.confirm(
+      `Cancelar agendamento?\n\nNome: ${item.nome}\nSacerdote: ${item.sacerdote}\nData: ${formatDateTimeBR(item.dataHora)}`
+    );
+    if (!confirmed) return;
+
+    setCancelingId(item.id);
+    if (onCancelAppointment) {
+      await onCancelAppointment(item.id, item.calendarId);
+    }
+    setCancelingId(null);
   };
 
   return (
@@ -195,7 +209,7 @@ export default function AdminDashboard({
             <Card className="p-4 overflow-hidden">
               <div className="flex items-center justify-between mb-3">
                 <h3 className="font-bold text-warm-900 text-sm">
-                  Consultas registradas
+                  Agendamentos
                 </h3>
                 {appointments.length > 0 && (
                   <span className="text-xs text-warm-400">{appointments.length} registros</span>
@@ -208,14 +222,16 @@ export default function AdminDashboard({
                       <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100">Data</th>
                       <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100">Sacerdote</th>
                       <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100">Nome</th>
-                      <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 hidden sm:table-cell">Email</th>
-                      <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 hidden sm:table-cell">Celular</th>
+                      <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 hidden md:table-cell">Email</th>
+                      <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 hidden md:table-cell">WhatsApp</th>
+                      <th className="text-left px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 hidden lg:table-cell">1a vez</th>
+                      <th className="text-center px-3 py-2.5 text-warm-700 font-semibold sticky top-0 bg-warm-50 border-b border-warm-100 w-16">Ação</th>
                     </tr>
                   </thead>
                   <tbody>
                     {pagedAppointments.length === 0 && (
                       <tr>
-                        <td className="px-3 py-4 text-warm-400" colSpan={5}>
+                        <td className="px-3 py-4 text-warm-400" colSpan={7}>
                           Nenhum registro encontrado.
                         </td>
                       </tr>
@@ -227,8 +243,27 @@ export default function AdminDashboard({
                         </td>
                         <td className="px-3 py-2.5 text-warm-800">{item.sacerdote}</td>
                         <td className="px-3 py-2.5 text-warm-800 font-medium">{item.nome}</td>
-                        <td className="px-3 py-2.5 text-warm-600 hidden sm:table-cell">{item.email || '-'}</td>
-                        <td className="px-3 py-2.5 text-warm-600 hidden sm:table-cell">{item.telefone || '-'}</td>
+                        <td className="px-3 py-2.5 text-warm-600 hidden md:table-cell">{item.email || '-'}</td>
+                        <td className="px-3 py-2.5 text-warm-600 hidden md:table-cell">
+                          {item.telefone ? formatWhatsApp(item.telefone) : '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-warm-600 hidden lg:table-cell">
+                          {item.primeiraVez ? 'Sim' : 'Não'}
+                        </td>
+                        <td className="px-3 py-2.5 text-center">
+                          <button
+                            onClick={() => handleCancel(item)}
+                            disabled={cancelingId === item.id}
+                            className="p-1.5 rounded-md text-red-500 hover:bg-red-50 cursor-pointer transition-colors disabled:opacity-30"
+                            title="Cancelar agendamento"
+                          >
+                            {cancelingId === item.id ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : (
+                              <Trash2 size={14} />
+                            )}
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

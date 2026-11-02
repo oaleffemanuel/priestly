@@ -17,6 +17,7 @@ export default function AdminPage() {
     setFilters,
     login,
     logout,
+    cancelAppointment,
   } = useAdmin();
 
   return (
@@ -54,6 +55,7 @@ export default function AdminPage() {
             filters={filters}
             onFiltersChange={setFilters}
             onLogout={logout}
+            onCancelAppointment={cancelAppointment}
           />
         )}
       </div>
